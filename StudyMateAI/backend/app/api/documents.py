@@ -4,13 +4,19 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.auth.security import get_current_user
 from app.config import settings
 from app.database import get_db
 from app.models.db_models import UploadedDocument, User
 from app.models.schemas import DocumentOut, DocumentSummaryOut, SampleDocumentInfo
-from app.services.document_extractor import DocumentExtractionError, extract_document
+from app.services.document_extractor import (
+    ALLOWED_EXTENSIONS,
+    DocumentExtractionError,
+    extract_document,
+    extract_document_from_path,
+)
 
 router = APIRouter(prefix="/api/documents", tags=["Documents"])
 
@@ -99,29 +105,59 @@ async def upload_document(
 
     safe_original = Path(file.filename).name
     ext = Path(safe_original).suffix.lower()
-    raw_bytes = await file.read()
-
-    if len(raw_bytes) > settings.max_upload_bytes:
+    if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
-            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File exceeds the {settings.MAX_UPLOAD_MB} MB upload limit.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unsupported file type '{ext}'. Allowed formats: PDF, PPTX, DOCX, TXT.",
         )
-
-    try:
-        extracted = extract_document(safe_original, raw_bytes, settings.max_upload_bytes)
-    except DocumentExtractionError as exc:
-        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
     stored_name = f"{uuid.uuid4().hex}{ext}"
     stored_path = settings.UPLOAD_DIR / stored_name
-    stored_path.write_bytes(raw_bytes)
+    total_bytes = 0
+    chunk_size = 1024 * 1024  # 1 MB streaming chunks
+
+    try:
+        with stored_path.open("wb") as out_f:
+            while True:
+                chunk = await file.read(chunk_size)
+                if not chunk:
+                    break
+                total_bytes += len(chunk)
+                if total_bytes > settings.max_upload_bytes:
+                    raise HTTPException(
+                        status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                        detail=f"File exceeds the {settings.MAX_UPLOAD_MB} MB upload limit.",
+                    )
+                out_f.write(chunk)
+
+        if total_bytes == 0:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded file is empty (0 bytes).")
+
+        extracted = await run_in_threadpool(
+            extract_document_from_path,
+            safe_original,
+            stored_path,
+            settings.max_upload_bytes,
+        )
+    except HTTPException:
+        if stored_path.exists():
+            stored_path.unlink(missing_ok=True)
+        raise
+    except DocumentExtractionError as exc:
+        if stored_path.exists():
+            stored_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except Exception:
+        if stored_path.exists():
+            stored_path.unlink(missing_ok=True)
+        raise
 
     doc = UploadedDocument(
         user_id=current_user.id,
         original_filename=safe_original,
         stored_filename=stored_name,
         file_type=extracted.file_type,
-        file_size_bytes=len(raw_bytes),
+        file_size_bytes=total_bytes,
         page_or_section_count=extracted.page_or_section_count,
         char_count=extracted.char_count,
         word_count=extracted.word_count,

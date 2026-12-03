@@ -189,3 +189,18 @@ class PromptEvaluation(Base):
     created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
 
     user = relationship("User", back_populates="prompt_evaluations")
+
+
+class GenerationJob(Base):
+    __tablename__ = "generation_jobs"
+
+    id = Column(String(64), primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    document_id = Column(Integer, ForeignKey("uploaded_documents.id", ondelete="SET NULL"), nullable=True)
+    status = Column(String(24), default="pending", nullable=False)  # pending | running | completed | failed
+    progress_pct = Column(Integer, default=0, nullable=False)
+    stage_message = Column(String(255), default="Queued study pack generation...", nullable=False)
+    study_pack_id = Column(Integer, ForeignKey("study_packs.id", ondelete="SET NULL"), nullable=True)
+    error_message = Column(Text, nullable=True)
+    created_at = Column(DateTime(timezone=True), default=utcnow, nullable=False)
+    updated_at = Column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)

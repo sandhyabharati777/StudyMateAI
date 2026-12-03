@@ -8,6 +8,7 @@ from app.models.db_models import (
     PracticeAttempt,
     PromptTemplate,
     PromptEvaluation,
+    GenerationJob,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "PracticeAttempt",
     "PromptTemplate",
     "PromptEvaluation",
+    "GenerationJob",
 ]

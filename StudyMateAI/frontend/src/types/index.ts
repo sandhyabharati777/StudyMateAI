@@ -241,3 +241,15 @@ export interface PromptEvaluationItem {
   notes?: string | null;
   created_at: string;
 }
+
+export interface GenerationJob {
+  id: string;
+  document_id: number | null;
+  status: 'pending' | 'running' | 'completed' | 'failed';
+  progress_pct: number;
+  stage_message: string;
+  study_pack_id: number | null;
+  error_message?: string | null;
+  created_at: string;
+  updated_at: string;
+}

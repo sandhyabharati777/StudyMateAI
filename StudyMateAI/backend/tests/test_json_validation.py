@@ -1,9 +1,11 @@
 import json
 import pytest
 from app.models.db_models import PromptTemplate
-from app.services.ai_provider import extract_json_object
+from app.models.schemas import AIShortLongItem, ExamQuestionItem
+from app.services.ai_provider import _parse_json_for_schema, extract_json_object
 from app.services.evaluation import evaluate_output
 from app.services.prompts.builder import build_prompt_from_template
+from app.services.study_pack_generator import _FlashcardsOnlySchema, _RevisionOnlySchema
 
 
 def test_extract_json_object_handles_fences_and_surrounding_text():
@@ -67,3 +69,31 @@ def test_all_prompt_templates_render_with_braces(test_db_session):
         )
         assert "LaTeX & Code Lecture" in built.user_prompt
         assert "sum_{i=1}^{n}" in built.user_prompt
+
+
+def test_parse_json_for_schema_wraps_single_field_list():
+    raw = '```json\n[{"front": "Gradient Descent", "back": "Optimizes weights iteratively."}]\n```'
+    parsed = _parse_json_for_schema(raw, _FlashcardsOnlySchema)
+    assert parsed == {
+        "flashcards": [{"front": "Gradient Descent", "back": "Optimizes weights iteratively."}]
+    }
+    with pytest.raises(ValueError):
+        _parse_json_for_schema(raw, _RevisionOnlySchema)
+
+
+def test_schema_coerces_bullet_lists_to_strings():
+    exam_item = ExamQuestionItem(
+        question="Compare supervised and unsupervised learning.",
+        marks_weight="10 Marks",
+        focus_area="Learning Paradigms",
+        answer_outline=["Define both paradigms", "Provide concrete examples"],
+    )
+    assert exam_item.answer_outline == "• Define both paradigms\n• Provide concrete examples"
+
+    short_item = AIShortLongItem(
+        question="What is backpropagation?",
+        correct_answer=["Computes gradients via chain rule"],
+        explanation=["Propagates loss backward through layers", "Updates parameters with optimizer"],
+    )
+    assert short_item.correct_answer == "• Computes gradients via chain rule"
+    assert "• Propagates loss backward through layers" in short_item.explanation

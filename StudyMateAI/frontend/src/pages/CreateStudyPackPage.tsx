@@ -12,10 +12,11 @@ import {
 import { api } from '../api/client';
 import { useAuth } from '../context/AuthContext';
 import { useToast } from '../context/ToastContext';
-import type { SampleDocumentInfo, StudyPackDetail, UploadedDocument } from '../types';
+import type { GenerationJob, SampleDocumentInfo, StudyPackDetail, UploadedDocument } from '../types';
 
 const ALLOWED_EXTS = ['.pdf', '.pptx', '.docx', '.txt'];
 const MAX_MB = 20;
+const PREVIEW_CHAR_LIMIT = 25000;
 
 export function CreateStudyPackPage({
   onPackCreated,
@@ -33,6 +34,7 @@ export function CreateStudyPackPage({
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [doc, setDoc] = useState<UploadedDocument | null>(null);
   const [previewTab, setPreviewTab] = useState<'text' | 'chunks'>('text');
+  const [showFullPreview, setShowFullPreview] = useState(false);
 
   // Generation Settings
   const [title, setTitle] = useState('');
@@ -47,7 +49,16 @@ export function CreateStudyPackPage({
   );
   const [useDemoMode, setUseDemoMode] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [generationProgress, setGenerationProgress] = useState(0);
+  const [generationStage, setGenerationStage] = useState('');
   const [generationError, setGenerationError] = useState<string | null>(null);
+  const activeRunRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      activeRunRef.current += 1;
+    };
+  }, []);
 
   useEffect(() => {
     api.get<SampleDocumentInfo[]>('/api/documents/samples').then(setSamples).catch(() => {});
@@ -91,6 +102,7 @@ export function CreateStudyPackPage({
         setUploadProgress
       );
       setDoc(uploaded);
+      setShowFullPreview(false);
       setTitle(uploaded.original_filename.replace(/\.[^/.]+$/, ''));
       showToast(`Extracted ${uploaded.word_count.toLocaleString()} words from ${uploaded.original_filename}`, 'success');
     } catch (err: any) {
@@ -110,6 +122,7 @@ export function CreateStudyPackPage({
       const loaded = await api.post<UploadedDocument>(`/api/documents/samples/${key}`);
       setUploadProgress(100);
       setDoc(loaded);
+      setShowFullPreview(false);
       setTitle(loaded.original_filename.replace(/\.[^/.]+$/, '').replace(/_/g, ' '));
       showToast(`Loaded sample lecture: ${loaded.original_filename}`, 'success');
     } catch (err: any) {
@@ -122,10 +135,14 @@ export function CreateStudyPackPage({
   const handleGenerate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!doc) return;
+    const runId = ++activeRunRef.current;
     setGenerationError(null);
     setGenerating(true);
+    setGenerationProgress(5);
+    setGenerationStage('Starting study pack generation...');
+
     try {
-      const pack = await api.post<StudyPackDetail>('/api/study-packs/generate', {
+      let job = await api.post<GenerationJob>('/api/study-packs/jobs', {
         document_id: doc.id,
         title: title.trim() || doc.original_filename,
         summary_length: summaryLength,
@@ -137,6 +154,24 @@ export function CreateStudyPackPage({
         language,
         use_demo_mode: useDemoMode,
       });
+
+      setGenerationProgress(job.progress_pct);
+      setGenerationStage(job.stage_message);
+
+      while (job.status === 'pending' || job.status === 'running') {
+        await new Promise((r) => setTimeout(r, 1500));
+        if (activeRunRef.current !== runId) return;
+        job = await api.get<GenerationJob>(`/api/study-packs/jobs/${job.id}`);
+        setGenerationProgress(job.progress_pct);
+        setGenerationStage(job.stage_message);
+      }
+
+      if (job.status === 'failed' || !job.study_pack_id) {
+        throw new Error(job.error_message || 'Study pack generation failed.');
+      }
+
+      const pack = await api.get<StudyPackDetail>(`/api/study-packs/${job.study_pack_id}`);
+      if (activeRunRef.current !== runId) return;
       showToast(
         pack.generation_mode === 'demo'
           ? 'Study pack generated in Demo Mode (local extraction).'
@@ -145,11 +180,14 @@ export function CreateStudyPackPage({
       );
       onPackCreated(pack);
     } catch (err: any) {
+      if (activeRunRef.current !== runId) return;
       const msg = err?.message || 'Study pack generation failed.';
       setGenerationError(msg);
       showToast(msg, 'error');
     } finally {
-      setGenerating(false);
+      if (activeRunRef.current === runId) {
+        setGenerating(false);
+      }
     }
   };
 
@@ -224,12 +262,18 @@ export function CreateStudyPackPage({
             {uploading && (
               <div className="mt-5 max-w-xs mx-auto">
                 <div className="flex justify-between text-xs font-medium text-indigo-700 mb-1">
-                  <span>Uploading & extracting text...</span>
+                  <span>
+                    {uploadProgress < 100
+                      ? 'Uploading file...'
+                      : 'Extracting text & chunking document...'}
+                  </span>
                   <span>{uploadProgress}%</span>
                 </div>
                 <div className="h-2 w-full rounded-full bg-indigo-100 overflow-hidden">
                   <div
-                    className="h-full bg-indigo-600 transition-all duration-200"
+                    className={`h-full bg-indigo-600 transition-all duration-200 ${
+                      uploadProgress === 100 ? 'animate-pulse' : ''
+                    }`}
                     style={{ width: `${uploadProgress}%` }}
                   />
                 </div>
@@ -324,9 +368,29 @@ export function CreateStudyPackPage({
             </div>
 
             {previewTab === 'text' ? (
-              <pre className="flex-1 max-h-[460px] overflow-y-auto whitespace-pre-wrap rounded-xl bg-slate-50 p-4 text-xs leading-relaxed text-slate-700 border border-slate-200/70 font-sans">
-                {doc.extracted_text}
-              </pre>
+              <div className="flex-1 flex flex-col gap-2">
+                {doc.extracted_text.length > PREVIEW_CHAR_LIMIT && (
+                  <div className="flex items-center justify-between rounded-lg bg-indigo-50/70 px-3 py-1.5 text-[11px] text-indigo-800 border border-indigo-100">
+                    <span>
+                      {showFullPreview
+                        ? `Showing full extracted text (${doc.extracted_text.length.toLocaleString()} chars)`
+                        : `Previewing first ${PREVIEW_CHAR_LIMIT.toLocaleString()} of ${doc.extracted_text.length.toLocaleString()} chars (full document saved for AI generation)`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowFullPreview((v) => !v)}
+                      className="font-semibold underline ml-2 shrink-0"
+                    >
+                      {showFullPreview ? 'Collapse' : 'Show all'}
+                    </button>
+                  </div>
+                )}
+                <pre className="flex-1 max-h-[460px] overflow-y-auto whitespace-pre-wrap rounded-xl bg-slate-50 p-4 text-xs leading-relaxed text-slate-700 border border-slate-200/70 font-sans">
+                  {showFullPreview || doc.extracted_text.length <= PREVIEW_CHAR_LIMIT
+                    ? doc.extracted_text
+                    : `${doc.extracted_text.slice(0, PREVIEW_CHAR_LIMIT)}\n\n... [Preview truncated for browser performance; all ${doc.chunks_json.length} chunk(s) are ready for generation]`}
+                </pre>
+              </div>
             ) : (
               <div className="flex-1 max-h-[460px] overflow-y-auto space-y-3">
                 {doc.chunks_json.map((ch) => (
@@ -477,6 +541,21 @@ export function CreateStudyPackPage({
             {generationError && (
               <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-800">
                 <span className="font-semibold">Generation failed:</span> {generationError}
+              </div>
+            )}
+
+            {generating && (
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/70 p-3.5 space-y-2">
+                <div className="flex items-center justify-between text-xs font-semibold text-indigo-800">
+                  <span className="truncate pr-2">{generationStage || 'Generating study pack...'}</span>
+                  <span>{generationProgress}%</span>
+                </div>
+                <div className="h-2 w-full rounded-full bg-indigo-100 overflow-hidden">
+                  <div
+                    className="h-full bg-indigo-600 transition-all duration-300"
+                    style={{ width: `${generationProgress}%` }}
+                  />
+                </div>
               </div>
             )}
 

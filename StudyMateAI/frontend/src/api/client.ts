@@ -78,6 +78,7 @@ export const api = {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
       xhr.open('POST', buildApiUrl(path), true);
+      xhr.timeout = 180000;
       const token = getStoredToken();
       if (token) {
         xhr.setRequestHeader('Authorization', `Bearer ${token}`);
@@ -100,12 +101,30 @@ export const api = {
             const parsed = JSON.parse(xhr.responseText);
             msg = parsed.detail || msg;
           } catch {
-            // ignore
+            if (xhr.status === 413) {
+              msg =
+                'File exceeds the upload limit (413). When hosted behind Vercel proxy, uploads over 4.5 MB are rejected by the edge proxy; try compressing images or splitting the PDF.';
+            } else if (xhr.status === 504) {
+              msg = 'Server timed out while extracting this document (504). Try splitting very large documents.';
+            }
           }
           reject(new ApiError(msg, xhr.status));
         }
       };
-      xhr.onerror = () => reject(new ApiError('Network error during file upload.', 0));
+      xhr.ontimeout = () =>
+        reject(
+          new ApiError(
+            'Upload or text extraction timed out after 3 minutes. Please retry or split very large files.',
+            408
+          )
+        );
+      xhr.onerror = () =>
+        reject(
+          new ApiError(
+            'Network error during file upload. Check your connection or ensure the file does not exceed proxy limits.',
+            0
+          )
+        );
       const formData = new FormData();
       formData.append('file', file);
       xhr.send(formData);

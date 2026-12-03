@@ -1,4 +1,5 @@
 from contextlib import asynccontextmanager
+import logging
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -7,6 +8,13 @@ from app.auth import routes as auth_routes
 from app.config import settings
 from app.database import SessionLocal, init_db
 from app.services.prompts.templates import seed_prompt_templates
+
+_studymate_logger = logging.getLogger("studymate")
+if not _studymate_logger.handlers:
+    _handler = logging.StreamHandler()
+    _handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+    _studymate_logger.addHandler(_handler)
+_studymate_logger.setLevel(logging.INFO)
 
 
 @asynccontextmanager

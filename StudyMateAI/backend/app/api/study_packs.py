@@ -1,14 +1,16 @@
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
+import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy.orm import Session
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query, status
+from sqlalchemy.orm import Session, sessionmaker
 
 from app.auth.security import get_current_user
 from app.database import get_db
 from app.models.db_models import (
     Flashcard,
+    GenerationJob,
     PracticeAttempt,
     Question,
     StudyPack,
@@ -17,13 +19,14 @@ from app.models.db_models import (
 )
 from app.models.schemas import (
     FlashcardOut,
+    GenerationJobOut,
     QuestionOut,
     StudyPackDetailOut,
     StudyPackGenerateRequest,
     StudyPackListItem,
     StudyPackRenameRequest,
 )
-from app.services.ai_provider import AIProviderError
+from app.services.ai_provider import AIProviderError, get_ai_provider
 from app.services.study_pack_generator import create_study_pack
 
 router = APIRouter(prefix="/api/study-packs", tags=["Study Packs"])
@@ -85,6 +88,141 @@ def generate_study_pack(
     return _serialize_pack_detail(pack)
 
 
+def _run_generation_job(
+    job_id: str,
+    user_id: int,
+    document_id: int,
+    payload: StudyPackGenerateRequest,
+    bind,
+) -> None:
+    LocalSession = sessionmaker(autocommit=False, autoflush=False, bind=bind, future=True)
+    db = LocalSession()
+    try:
+        job = db.query(GenerationJob).filter(GenerationJob.id == job_id).first()
+        if not job:
+            return
+        job.status = "running"
+        job.progress_pct = 5
+        job.stage_message = "Starting study pack generation..."
+        db.commit()
+
+        doc = (
+            db.query(UploadedDocument)
+            .filter(UploadedDocument.id == document_id, UploadedDocument.user_id == user_id)
+            .first()
+        )
+        if not doc:
+            job.status = "failed"
+            job.error_message = "Uploaded document no longer exists."
+            db.commit()
+            return
+
+        def on_progress(pct: int, msg: str) -> None:
+            j = db.query(GenerationJob).filter(GenerationJob.id == job_id).first()
+            if j:
+                j.progress_pct = max(j.progress_pct, min(99, pct))
+                j.stage_message = msg[:250]
+                db.commit()
+
+        pack = create_study_pack(
+            db=db,
+            user_id=user_id,
+            doc=doc,
+            req=payload,
+            progress_cb=on_progress,
+        )
+        job = db.query(GenerationJob).filter(GenerationJob.id == job_id).first()
+        if job:
+            job.status = "completed"
+            job.progress_pct = 100
+            job.stage_message = "Study pack generated successfully."
+            job.study_pack_id = pack.id
+            db.commit()
+    except AIProviderError as exc:
+        db.rollback()
+        job = db.query(GenerationJob).filter(GenerationJob.id == job_id).first()
+        if job:
+            job.status = "failed"
+            job.error_message = exc.message
+            job.stage_message = "Generation failed."
+            db.commit()
+    except Exception as exc:
+        db.rollback()
+        job = db.query(GenerationJob).filter(GenerationJob.id == job_id).first()
+        if job:
+            job.status = "failed"
+            job.error_message = f"Unexpected generation error: {str(exc)[:300]}"
+            job.stage_message = "Generation failed."
+            db.commit()
+    finally:
+        db.close()
+
+
+@router.post("/jobs", response_model=GenerationJobOut, status_code=status.HTTP_202_ACCEPTED)
+def start_generation_job(
+    payload: StudyPackGenerateRequest,
+    background_tasks: BackgroundTasks,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    doc = (
+        db.query(UploadedDocument)
+        .filter(UploadedDocument.id == payload.document_id, UploadedDocument.user_id == current_user.id)
+        .first()
+    )
+    if not doc:
+        raise HTTPException(status_code=404, detail="Uploaded document not found.")
+
+    provider = get_ai_provider()
+    if not payload.use_demo_mode and not provider.is_configured():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "GEMINI_API_KEY is not configured. Add GEMINI_API_KEY to StudyMateAI/.env, "
+                "or enable Demo Mode in the generator to test the workflow locally."
+            ),
+        )
+
+    job_id = uuid.uuid4().hex
+    job = GenerationJob(
+        id=job_id,
+        user_id=current_user.id,
+        document_id=doc.id,
+        status="pending",
+        progress_pct=2,
+        stage_message=f"Queued ({len(doc.chunks_json or [])} chunk(s))...",
+    )
+    db.add(job)
+    db.commit()
+    db.refresh(job)
+
+    background_tasks.add_task(
+        _run_generation_job,
+        job_id,
+        current_user.id,
+        doc.id,
+        payload,
+        db.get_bind(),
+    )
+    return GenerationJobOut.model_validate(job)
+
+
+@router.get("/jobs/{job_id}", response_model=GenerationJobOut)
+def get_generation_job(
+    job_id: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    job = (
+        db.query(GenerationJob)
+        .filter(GenerationJob.id == job_id, GenerationJob.user_id == current_user.id)
+        .first()
+    )
+    if not job:
+        raise HTTPException(status_code=404, detail="Generation job not found.")
+    return GenerationJobOut.model_validate(job)
+
+
 @router.get("/dashboard")
 def get_dashboard(
     current_user: User = Depends(get_current_user),
@@ -120,10 +258,13 @@ def get_dashboard(
         round(sum(a.score_percentage for a in attempts) / len(attempts), 1) if attempts else 0.0
     )
 
-    # 7-day activity overview
     today = datetime.now(timezone.utc).date()
     day_buckets = {
-        (today - timedelta(days=offset)).isoformat(): {"date": (today - timedelta(days=offset)).strftime("%b %d"), "packs": 0, "quizzes": 0}
+        (today - timedelta(days=offset)).isoformat(): {
+            "date": (today - timedelta(days=offset)).strftime("%b %d"),
+            "packs": 0,
+            "quizzes": 0,
+        }
         for offset in range(6, -1, -1)
     }
     for p in packs:

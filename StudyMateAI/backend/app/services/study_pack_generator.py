@@ -1,5 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import re
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -15,15 +16,17 @@ from app.models.schemas import (
     AIFlashcardItem,
     AIMCQItem,
     AIShortLongItem,
-    AISummaryPayload,
     ExamQuestionItem,
     KeyTermItem,
     RevisionSheetData,
     StudyPackGenerateRequest,
     TopicNoteItem,
 )
+from app.config import settings
 from app.services.ai_provider import AIProvider, AIProviderError, get_ai_provider
-from app.services.prompts.builder import build_prompt_from_template
+from app.services.prompts.builder import BuiltPrompt, build_prompt_from_template
+
+ProgressCallback = Optional[Callable[[int, str], None]]
 
 
 class _SummaryOnlySchema(BaseModel):
@@ -58,6 +61,14 @@ class _RevisionOnlySchema(BaseModel):
     revision_sheet: RevisionSheetData
 
 
+def _report(progress_cb: ProgressCallback, pct: int, message: str) -> None:
+    if progress_cb is not None:
+        try:
+            progress_cb(pct, message)
+        except Exception:
+            pass
+
+
 def _get_default_template(db: Session, task_type: str) -> PromptTemplate:
     tpl = (
         db.query(PromptTemplate)
@@ -82,7 +93,6 @@ def _normalize_mcq(item: Dict[str, Any]) -> Dict[str, Any]:
         options.append(f"Option {len(options) + 1}")
     correct = str(item.get("correct_answer") or "").strip()
     if correct not in options:
-        # Try case-insensitive match or letter prefix match (A/B/C/D)
         lower_map = {o.lower(): o for o in options}
         if correct.lower() in lower_map:
             correct = lower_map[correct.lower()]
@@ -96,6 +106,82 @@ def _normalize_mcq(item: Dict[str, Any]) -> Dict[str, Any]:
     return item
 
 
+def _coalesce_chunks(
+    chunks: List[Dict[str, Any]],
+    max_macro_chunks: int = 6,
+    max_chars_per_macro: int = 45000,
+) -> Tuple[List[Dict[str, Any]], Optional[str]]:
+    """
+    Preserve full-document coverage for arbitrarily long documents.
+    If chunk count exceeds max_macro_chunks, group contiguous chunks evenly into
+    macro-chunks bounded by max_chars_per_macro instead of truncating trailing pages.
+    """
+    if len(chunks) <= max_macro_chunks:
+        out: List[Dict[str, Any]] = []
+        trimmed = False
+        for ch in chunks:
+            txt = ch.get("text", "")
+            if len(txt) > max_chars_per_macro:
+                txt = txt[:max_chars_per_macro]
+                trimmed = True
+            out.append({"label": ch.get("label", "Section"), "text": txt})
+        warn = (
+            "One or more oversized document chunks were trimmed to stay within safe model token limits."
+            if trimmed
+            else None
+        )
+        return out, warn
+
+    # Group chunks evenly into max_macro_chunks contiguous buckets
+    macro_chunks: List[Dict[str, Any]] = []
+    n = len(chunks)
+    trimmed_sections = 0
+    for i in range(max_macro_chunks):
+        start_idx = (i * n) // max_macro_chunks
+        end_idx = ((i + 1) * n) // max_macro_chunks
+        group = chunks[start_idx:end_idx]
+        if not group:
+            continue
+        first_label = group[0].get("label", f"Chunk {start_idx + 1}")
+        last_label = group[-1].get("label", f"Chunk {end_idx}")
+        label = first_label if len(group) == 1 else f"{first_label} ... {last_label}"
+
+        combined = "\n\n".join(c.get("text", "") for c in group).strip()
+        if len(combined) > max_chars_per_macro:
+            # Sample start & end within oversized macro-chunk rather than dropping later sections completely
+            half = (max_chars_per_macro - 40) // 2
+            combined = combined[:half] + "\n\n[...middle excerpt condensed...]\n\n" + combined[-half:]
+            trimmed_sections += 1
+        macro_chunks.append({"label": label, "text": combined})
+
+    note = (
+        f"Long document ({n} chunks) was grouped into {len(macro_chunks)} full-document sections for processing"
+        + (f" ({trimmed_sections} dense sections condensed to fit token limits)." if trimmed_sections else ".")
+    )
+    return macro_chunks, note
+
+
+def _sample_balanced_excerpts(macro_chunks: List[Dict[str, Any]], max_total_chars: int = 14000) -> str:
+    """Take proportional source excerpts from every macro-chunk (start, middle, end)."""
+    if not macro_chunks:
+        return ""
+    per_chunk = max(600, max_total_chars // len(macro_chunks))
+    parts: List[str] = []
+    for mc in macro_chunks:
+        txt = mc.get("text", "")
+        snippet = txt[:per_chunk]
+        parts.append(f"[{mc.get('label', 'Section')}]\n{snippet}")
+    return "\n\n".join(parts)[:max_total_chars]
+
+
+def _sample_evenly(items: List[Any], count: int) -> List[Any]:
+    if len(items) <= count:
+        return items
+    if count <= 1:
+        return [items[0]]
+    return [items[(i * (len(items) - 1)) // (count - 1)] for i in range(count)]
+
+
 def _prepare_context_from_chunks(
     doc: UploadedDocument,
     provider: AIProvider,
@@ -105,55 +191,79 @@ def _prepare_context_from_chunks(
     summary_length: str,
     language: str,
     usage_acc: Dict[str, int],
-) -> tuple[str, Optional[Dict[str, Any]]]:
+    progress_cb: ProgressCallback = None,
+) -> Tuple[str, Optional[Dict[str, Any]]]:
     """
     If document fits in a single chunk, return text directly.
-    If multi-chunk, summarize each chunk preserving section labels and synthesize context for downstream tasks.
+    If multi-chunk, map-summarize all chunks (grouped cleanly for very long docs) concurrently,
+    then synthesize a unified summary and cross-document context.
     """
     chunks = doc.chunks_json or []
     if len(chunks) <= 1:
+        _report(progress_cb, 20, "Preparing document content for AI generation...")
         return doc.extracted_text[:28000], None
 
-    # Multi-chunk processing: extract structured notes per chunk (up to 6 chunks safely)
-    sum_tpl = _get_default_template(db, "summarization")
-    chunk_summaries: List[str] = []
-    merged_notes: List[Dict[str, Any]] = []
-    merged_points: List[str] = []
-    warnings: List[str] = []
+    macro_chunks, coalescing_note = _coalesce_chunks(chunks)
+    total_mc = len(macro_chunks)
+    _report(progress_cb, 15, f"Analyzing long document across {total_mc} sections...")
 
-    for chunk in chunks[:6]:
+    # Build all chunk prompts on the calling thread (never share SQLAlchemy Session across threads)
+    sum_tpl = _get_default_template(db, "summarization")
+    chunk_prompts: List[Tuple[int, str, BuiltPrompt]] = []
+    for idx, mc in enumerate(macro_chunks):
         built = build_prompt_from_template(
             sum_tpl,
-            title=f"{title} ({chunk.get('label', 'Part')})",
-            content=chunk.get("text", ""),
+            title=f"{title} ({mc['label']})",
+            content=mc["text"],
             difficulty=difficulty,
             summary_length="Medium",
             language=language,
         )
-        res = provider.generate_structured_json(
-            system_instruction=built.system_instruction,
-            user_prompt=built.user_prompt,
-            response_schema=_SummaryOnlySchema,
-        )
+        chunk_prompts.append((idx, mc["label"], built))
+
+    # Map phase: summarize macro-chunks with bounded concurrency to avoid overloading Gemini
+    ordered_results: Dict[int, Any] = {}
+    completed_count = 0
+    max_workers = max(1, min(settings.AI_MAX_CONCURRENT_REQUESTS, total_mc))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        future_map = {
+            pool.submit(
+                provider.generate_structured_json,
+                system_instruction=built.system_instruction,
+                user_prompt=built.user_prompt,
+                response_schema=_SummaryOnlySchema,
+            ): (idx, label)
+            for idx, label, built in chunk_prompts
+        }
+        for future in as_completed(future_map):
+            idx, label = future_map[future]
+            res = future.result()
+            ordered_results[idx] = (label, res)
+            completed_count += 1
+            pct = 15 + int((completed_count / total_mc) * 40)  # 15% -> 55%
+            _report(progress_cb, pct, f"Summarized section {completed_count} of {total_mc} ({label[:40]})...")
+
+    chunk_summaries: List[str] = []
+    merged_notes: List[Dict[str, Any]] = []
+    merged_points: List[str] = []
+    warnings: List[str] = [coalescing_note] if coalescing_note else []
+
+    for idx in range(total_mc):
+        label, res = ordered_results[idx]
         _merge_usage(usage_acc, res.token_usage)
         d = res.data
-        chunk_summaries.append(f"[{chunk.get('label', 'Section')}]\n{d.get('executive_summary', '')}")
+        chunk_summaries.append(f"[{label}]\n{d.get('executive_summary', '')}")
         merged_notes.extend(d.get("detailed_notes", []))
         merged_points.extend(d.get("key_points", []))
         if d.get("source_grounded_warning"):
             warnings.append(str(d["source_grounded_warning"]))
 
-    if len(chunks) > 6:
-        warnings.append(
-            f"Document contained {len(chunks)} chunks; processed first 6 chunks ({sum(c.get('token_estimate', 0) for c in chunks[:6])} est. tokens)."
-        )
-
+    _report(progress_cb, 60, "Synthesizing unified cross-document executive summary...")
     synthesized_context = "\n\n".join(chunk_summaries)
-    # Final executive synthesis over chunk summaries
     synth_built = build_prompt_from_template(
         sum_tpl,
         title=title,
-        content=synthesized_context,
+        content=synthesized_context[:32000],
         difficulty=difficulty,
         summary_length=summary_length,
         language=language,
@@ -165,7 +275,6 @@ def _prepare_context_from_chunks(
     )
     _merge_usage(usage_acc, synth_res.token_usage)
 
-    # Deduplicate key points while preserving order
     seen_pts = set()
     unique_pts: List[str] = []
     for pt in synth_res.data.get("key_points", []) + merged_points:
@@ -174,18 +283,22 @@ def _prepare_context_from_chunks(
             seen_pts.add(key)
             unique_pts.append(pt.strip())
 
+    # Deduplicate warning fragments
+    unique_warnings = list(dict.fromkeys(w for w in warnings if w))
     combined_summary = {
         "executive_summary": synth_res.data.get("executive_summary", ""),
         "detailed_notes": merged_notes or synth_res.data.get("detailed_notes", []),
-        "key_points": unique_pts[:14],
-        "source_grounded_warning": "; ".join(warnings) if warnings else synth_res.data.get("source_grounded_warning"),
+        "key_points": unique_pts[:18],
+        "source_grounded_warning": "; ".join(unique_warnings)
+        if unique_warnings
+        else synth_res.data.get("source_grounded_warning"),
     }
 
-    # Build compact grounded text for downstream generators preserving section facts
+    balanced_excerpt = _sample_balanced_excerpts(macro_chunks, max_total_chars=14000)
     rich_context = (
         f"Executive Synthesis:\n{combined_summary['executive_summary']}\n\n"
-        f"Chunk Summaries & Section Details:\n{synthesized_context}\n\n"
-        f"Source Excerpt:\n{doc.extracted_text[:14000]}"
+        f"Section Summaries Across Entire Document:\n{synthesized_context[:16000]}\n\n"
+        f"Balanced Source Excerpts (Start, Middle, End):\n{balanced_excerpt}"
     )
     return rich_context, combined_summary
 
@@ -196,6 +309,7 @@ def _generate_with_ai(
     req: StudyPackGenerateRequest,
     title: str,
     provider: AIProvider,
+    progress_cb: ProgressCallback = None,
 ) -> Dict[str, Any]:
     usage_acc: Dict[str, int] = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
@@ -208,11 +322,13 @@ def _generate_with_ai(
         summary_length=req.summary_length,
         language=req.language,
         usage_acc=usage_acc,
+        progress_cb=progress_cb,
     )
 
     if precomputed_summary is not None:
         summary_data = precomputed_summary
     else:
+        _report(progress_cb, 35, "Generating executive summary and topic-wise notes...")
         sum_tpl = _get_default_template(db, "summarization")
         sum_prompt = build_prompt_from_template(
             sum_tpl,
@@ -230,106 +346,125 @@ def _generate_with_ai(
         _merge_usage(usage_acc, sum_res.token_usage)
         summary_data = sum_res.data
 
-    # 2. Key Terms
-    kw_tpl = _get_default_template(db, "keyword_extraction")
-    kw_prompt = build_prompt_from_template(
-        kw_tpl, title=title, content=context_text, difficulty=req.difficulty, language=req.language
-    )
-    kw_res = provider.generate_structured_json(
-        system_instruction=kw_prompt.system_instruction,
-        user_prompt=kw_prompt.user_prompt,
-        response_schema=_KeyTermsOnlySchema,
-    )
-    _merge_usage(usage_acc, kw_res.token_usage)
+    # Build all 6 downstream prompts on the calling thread before parallel dispatch
+    _report(progress_cb, 65, "Generating key terms, MCQs, short/long questions, flashcards, and revision sheet...")
+    task_specs: List[Tuple[str, BuiltPrompt, Type[BaseModel], str]] = [
+        (
+            "key_terms",
+            build_prompt_from_template(
+                _get_default_template(db, "keyword_extraction"),
+                title=title,
+                content=context_text,
+                difficulty=req.difficulty,
+                language=req.language,
+            ),
+            _KeyTermsOnlySchema,
+            "key terms",
+        ),
+        (
+            "mcqs",
+            build_prompt_from_template(
+                _get_default_template(db, "mcq_generation"),
+                title=title,
+                content=context_text,
+                difficulty=req.difficulty,
+                language=req.language,
+                count=req.mcq_count,
+            ),
+            _MCQsOnlySchema,
+            "MCQs",
+        ),
+        (
+            "short_answers",
+            build_prompt_from_template(
+                _get_default_template(db, "short_answer_generation"),
+                title=title,
+                content=context_text,
+                difficulty=req.difficulty,
+                language=req.language,
+                count=req.short_answer_count,
+            ),
+            _ShortAnswersOnlySchema,
+            "short-answer questions",
+        ),
+        (
+            "long_answers",
+            build_prompt_from_template(
+                _get_default_template(db, "long_answer_generation"),
+                title=title,
+                content=context_text,
+                difficulty=req.difficulty,
+                language=req.language,
+                count=req.long_answer_count,
+            ),
+            _LongAnswersOnlySchema,
+            "long-answer questions",
+        ),
+        (
+            "flashcards",
+            build_prompt_from_template(
+                _get_default_template(db, "flashcard_generation"),
+                title=title,
+                content=context_text,
+                difficulty=req.difficulty,
+                language=req.language,
+                count=req.flashcard_count,
+            ),
+            _FlashcardsOnlySchema,
+            "flashcards",
+        ),
+        (
+            "revision",
+            build_prompt_from_template(
+                _get_default_template(db, "revision_sheet_generation"),
+                title=title,
+                content=context_text,
+                difficulty=req.difficulty,
+                language=req.language,
+            ),
+            _RevisionOnlySchema,
+            "exam questions & revision sheet",
+        ),
+    ]
 
-    # 3. MCQs
-    mcq_tpl = _get_default_template(db, "mcq_generation")
-    mcq_prompt = build_prompt_from_template(
-        mcq_tpl,
-        title=title,
-        content=context_text,
-        difficulty=req.difficulty,
-        language=req.language,
-        count=req.mcq_count,
-    )
-    mcq_res = provider.generate_structured_json(
-        system_instruction=mcq_prompt.system_instruction,
-        user_prompt=mcq_prompt.user_prompt,
-        response_schema=_MCQsOnlySchema,
-    )
-    _merge_usage(usage_acc, mcq_res.token_usage)
+    task_results: Dict[str, Any] = {}
+    done_tasks = 0
+    downstream_workers = max(1, min(settings.AI_MAX_CONCURRENT_REQUESTS, len(task_specs)))
+    with ThreadPoolExecutor(max_workers=downstream_workers) as pool:
+        futures = {
+            pool.submit(
+                provider.generate_structured_json,
+                system_instruction=prompt.system_instruction,
+                user_prompt=prompt.user_prompt,
+                response_schema=schema,
+            ): (key, label)
+            for key, prompt, schema, label in task_specs
+        }
+        for future in as_completed(futures):
+            key, label = futures[future]
+            res = future.result()
+            task_results[key] = res
+            done_tasks += 1
+            pct = 65 + int((done_tasks / len(task_specs)) * 28)  # 65% -> 93%
+            _report(progress_cb, pct, f"Generated {label} ({done_tasks}/{len(task_specs)})...")
+
+    for res in task_results.values():
+        _merge_usage(usage_acc, res.token_usage)
+
+    kw_res = task_results["key_terms"]
+    mcq_res = task_results["mcqs"]
+    sa_res = task_results["short_answers"]
+    la_res = task_results["long_answers"]
+    fc_res = task_results["flashcards"]
+    rev_res = task_results["revision"]
+
     mcqs = [_normalize_mcq(m) for m in mcq_res.data.get("mcqs", [])[: req.mcq_count]]
-
-    # 4. Short Answer Questions
-    sa_tpl = _get_default_template(db, "short_answer_generation")
-    sa_prompt = build_prompt_from_template(
-        sa_tpl,
-        title=title,
-        content=context_text,
-        difficulty=req.difficulty,
-        language=req.language,
-        count=req.short_answer_count,
-    )
-    sa_res = provider.generate_structured_json(
-        system_instruction=sa_prompt.system_instruction,
-        user_prompt=sa_prompt.user_prompt,
-        response_schema=_ShortAnswersOnlySchema,
-    )
-    _merge_usage(usage_acc, sa_res.token_usage)
-
-    # 5. Long Answer Questions
-    la_tpl = _get_default_template(db, "long_answer_generation")
-    la_prompt = build_prompt_from_template(
-        la_tpl,
-        title=title,
-        content=context_text,
-        difficulty=req.difficulty,
-        language=req.language,
-        count=req.long_answer_count,
-    )
-    la_res = provider.generate_structured_json(
-        system_instruction=la_prompt.system_instruction,
-        user_prompt=la_prompt.user_prompt,
-        response_schema=_LongAnswersOnlySchema,
-    )
-    _merge_usage(usage_acc, la_res.token_usage)
-
-    # 6. Flashcards
-    fc_tpl = _get_default_template(db, "flashcard_generation")
-    fc_prompt = build_prompt_from_template(
-        fc_tpl,
-        title=title,
-        content=context_text,
-        difficulty=req.difficulty,
-        language=req.language,
-        count=req.flashcard_count,
-    )
-    fc_res = provider.generate_structured_json(
-        system_instruction=fc_prompt.system_instruction,
-        user_prompt=fc_prompt.user_prompt,
-        response_schema=_FlashcardsOnlySchema,
-    )
-    _merge_usage(usage_acc, fc_res.token_usage)
-
-    # 7. Exam Questions + Revision Sheet
-    rev_tpl = _get_default_template(db, "revision_sheet_generation")
-    rev_prompt = build_prompt_from_template(
-        rev_tpl,
-        title=title,
-        content=context_text,
-        difficulty=req.difficulty,
-        language=req.language,
-    )
-    rev_res = provider.generate_structured_json(
-        system_instruction=rev_prompt.system_instruction,
-        user_prompt=rev_prompt.user_prompt,
-        response_schema=_RevisionOnlySchema,
-    )
-    _merge_usage(usage_acc, rev_res.token_usage)
+    models_used = list(dict.fromkeys(r.model_used for r in task_results.values() if r.model_used))
+    model_summary = ", ".join(models_used) if models_used else getattr(provider, "model_name", "gemini-3.5-flash-lite")
 
     return {
         "generation_mode": "ai",
-        "model_used": rev_res.model_used or getattr(provider, "model_name", "gemini-3.5-flash-lite"),
+        "model_used": model_summary,
         "source_grounded_warning": summary_data.get("source_grounded_warning"),
         "executive_summary": summary_data.get("executive_summary", ""),
         "detailed_notes": summary_data.get("detailed_notes", []),
@@ -367,31 +502,37 @@ def _generate_demo_study_pack(
     doc: UploadedDocument,
     req: StudyPackGenerateRequest,
     title: str,
+    progress_cb: ProgressCallback = None,
 ) -> Dict[str, Any]:
     """
     Clearly labeled DEMO mode generator used only when GEMINI_API_KEY is absent
-    and the user explicitly runs in Demo Mode for UI/workflow verification.
-    Extracts structured snippets directly from the uploaded document without calling Gemini.
+    or the user explicitly runs in Demo Mode for UI/workflow verification.
+    Samples across the full document without calling Gemini.
     """
+    _report(progress_cb, 35, "Building local Demo Mode extraction preview...")
     blocks = _extract_section_blocks(doc.extracted_text)
-    sentences = _extract_sentences(doc.extracted_text)
+    sampled_blocks = _sample_evenly(blocks, 8)
+
+    # Collect sentences across sampled blocks so long docs are represented start-to-end
+    sentences: List[str] = []
+    for blk in sampled_blocks:
+        sentences.extend(_extract_sentences(blk["body"])[:4])
     if not sentences:
         sentences = [doc.extracted_text[:200]]
 
-    # Build executive summary proportional to requested length
     summary_sent_count = {"Short": 2, "Medium": 4, "Detailed": 6}[req.summary_length]
     exec_summary = (
         f"[DEMO MODE – Local Extraction Preview] "
-        + " ".join(sentences[:summary_sent_count])
+        + " ".join(_sample_evenly(sentences, summary_sent_count))
     )
     if req.language == "Hindi":
         exec_summary = (
             "[DEMO MODE – स्थानीय पूर्वावलोकन (Gemini API कुंजी के बिना)] "
-            + " ".join(sentences[:summary_sent_count])
+            + " ".join(_sample_evenly(sentences, summary_sent_count))
         )
 
     detailed_notes = []
-    for i, blk in enumerate(blocks[:6], start=1):
+    for i, blk in enumerate(sampled_blocks, start=1):
         blk_sents = _extract_sentences(blk["body"])
         heading = blk["body"].split("\n")[0][:70] if blk["body"] else blk["label"]
         detailed_notes.append(
@@ -403,23 +544,25 @@ def _generate_demo_study_pack(
             }
         )
 
-    key_points = [s[:180] for s in sentences[:6]]
+    key_points = [s[:180] for s in _sample_evenly(sentences, 8)]
 
-    # Extract definition-like lines (containing ':' or '-')
     key_terms = []
-    for line in doc.extracted_text.splitlines():
-        line_clean = line.strip(" -*\t")
-        if ":" in line_clean and 8 < len(line_clean) < 240 and not line_clean.startswith("["):
-            left, right = line_clean.split(":", 1)
-            if 2 <= len(left.split()) <= 6 and len(right.strip()) > 15:
-                key_terms.append(
-                    {
-                        "term": left.strip(),
-                        "definition": right.strip()[:220],
-                        "context": "Extracted directly from lecture notes (Demo Mode)",
-                    }
-                )
-        if len(key_terms) >= 8:
+    for blk in sampled_blocks:
+        for line in blk["body"].splitlines():
+            line_clean = line.strip(" -*\t")
+            if ":" in line_clean and 8 < len(line_clean) < 240 and not line_clean.startswith("["):
+                left, right = line_clean.split(":", 1)
+                if 2 <= len(left.split()) <= 6 and len(right.strip()) > 15:
+                    key_terms.append(
+                        {
+                            "term": left.strip(),
+                            "definition": right.strip()[:220],
+                            "context": f"{blk['label']} (Demo Mode)",
+                        }
+                    )
+            if len(key_terms) >= 10:
+                break
+        if len(key_terms) >= 10:
             break
     if not key_terms:
         key_terms = [
@@ -428,10 +571,9 @@ def _generate_demo_study_pack(
                 "definition": s[:180],
                 "context": "Demo extraction",
             }
-            for i, s in enumerate(sentences[:4])
+            for i, s in enumerate(_sample_evenly(sentences, 6))
         ]
 
-    # Build grounded Demo MCQs from extracted sentences/terms
     mcqs = []
     for i in range(req.mcq_count):
         term_item = key_terms[i % len(key_terms)]
@@ -440,7 +582,6 @@ def _generate_demo_study_pack(
             other_defs.append(f"Unrelated concept distractor #{len(other_defs) + 1} not supported for {term_item['term']}")
         correct = term_item["definition"][:95]
         options = [correct] + other_defs[:3]
-        # Deterministic rotation so correct answer isn't always index 0
         shift = i % 4
         options = options[shift:] + options[:shift]
         mcqs.append(
@@ -450,7 +591,7 @@ def _generate_demo_study_pack(
                 "correct_answer": correct,
                 "explanation": f"Source notes define {term_item['term']} as: {term_item['definition'][:160]}",
                 "difficulty": req.difficulty,
-                "source_reference": blocks[i % len(blocks)]["label"],
+                "source_reference": sampled_blocks[i % len(sampled_blocks)]["label"],
             }
         )
 
@@ -463,13 +604,13 @@ def _generate_demo_study_pack(
                 "correct_answer": term_item["definition"],
                 "explanation": "Demo rubric: Student answer should capture the core definition from the source notes.",
                 "difficulty": req.difficulty,
-                "source_reference": blocks[i % len(blocks)]["label"],
+                "source_reference": sampled_blocks[i % len(sampled_blocks)]["label"],
             }
         )
 
     long_answers = []
     for i in range(req.long_answer_count):
-        blk = blocks[i % len(blocks)]
+        blk = sampled_blocks[i % len(sampled_blocks)]
         blk_sents = _extract_sentences(blk["body"])
         long_answers.append(
             {
@@ -490,9 +631,9 @@ def _generate_demo_study_pack(
             topic = title
         else:
             s = sentences[i % len(sentences)]
-            front = f"Key Fact #{i + 1} from {blocks[i % len(blocks)]['label']}"
+            front = f"Key Fact #{i + 1} from {sampled_blocks[i % len(sampled_blocks)]['label']}"
             back = s[:200]
-            topic = blocks[i % len(blocks)]["label"]
+            topic = sampled_blocks[i % len(sampled_blocks)]["label"]
         flashcards.append({"front": front, "back": back, "topic": topic})
 
     exam_questions = [
@@ -513,9 +654,10 @@ def _generate_demo_study_pack(
             "Avoid confusing closely related terms listed in Key Terms.",
             "Remember to run with a valid GEMINI_API_KEY for full AI synthesis.",
         ],
-        "quick_checklist": [f"Reviewed {blk['label']}" for blk in blocks[:5]],
+        "quick_checklist": [f"Reviewed {blk['label']}" for blk in sampled_blocks[:6]],
     }
 
+    _report(progress_cb, 90, "Finalizing Demo Mode study pack...")
     return {
         "generation_mode": "demo",
         "model_used": "demo-local-extractor",
@@ -543,6 +685,7 @@ def create_study_pack(
     doc: UploadedDocument,
     req: StudyPackGenerateRequest,
     provider: Optional[AIProvider] = None,
+    progress_cb: ProgressCallback = None,
 ) -> StudyPack:
     ai = provider or get_ai_provider()
     title = (req.title or doc.original_filename.rsplit(".", 1)[0]).strip() or "Untitled Study Pack"
@@ -554,10 +697,11 @@ def create_study_pack(
                 "or enable Demo Mode in the generator to test the workflow locally.",
                 code="missing_api_key",
             )
-        payload = _generate_demo_study_pack(doc, req, title)
+        payload = _generate_demo_study_pack(doc, req, title, progress_cb=progress_cb)
     else:
-        payload = _generate_with_ai(db, doc, req, title, ai)
+        payload = _generate_with_ai(db, doc, req, title, ai, progress_cb=progress_cb)
 
+    _report(progress_cb, 95, "Saving generated study pack to database...")
     pack = StudyPack(
         user_id=user_id,
         document_id=doc.id,
@@ -620,4 +764,5 @@ def create_study_pack(
 
     db.commit()
     db.refresh(pack)
+    _report(progress_cb, 100, "Study pack ready!")
     return pack

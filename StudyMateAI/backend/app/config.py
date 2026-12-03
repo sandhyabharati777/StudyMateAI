@@ -20,6 +20,7 @@ class Settings(BaseSettings):
 
     GEMINI_API_KEY: str = ""
     GEMINI_MODEL: str = "gemini-3.5-flash-lite"
+    GEMINI_FALLBACK_MODELS: str = "gemini-flash-lite-latest,gemini-3-flash-preview"
 
     SECRET_KEY: str = "studymate-local-dev-secret-key-change-in-production"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60 * 24 * 7  # 7 days
@@ -30,10 +31,25 @@ class Settings(BaseSettings):
     ALLOWED_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173"
     ALLOWED_ORIGIN_REGEX: str = r"https://.*\.vercel\.app"
     AI_REQUEST_TIMEOUT_SECONDS: int = 60
-    AI_MAX_RETRIES: int = 2
+    AI_MAX_RETRIES: int = 3
+    AI_BACKOFF_BASE_SECONDS: float = 1.5
+    AI_BACKOFF_MAX_SECONDS: float = 16.0
+    AI_MAX_CONCURRENT_REQUESTS: int = 2
 
     UPLOAD_DIR: Path = BACKEND_DIR / "uploads"
     SAMPLE_DATA_DIR: Path = BACKEND_DIR / "sample_data"
+
+    @property
+    def fallback_models(self) -> List[str]:
+        primary = (self.GEMINI_MODEL or "").strip()
+        seen = {primary} if primary else set()
+        models: List[str] = []
+        for m in (self.GEMINI_FALLBACK_MODELS or "").split(","):
+            clean = m.strip()
+            if clean and clean not in seen:
+                seen.add(clean)
+                models.append(clean)
+        return models
 
     @property
     def cors_origins(self) -> List[str]:

@@ -1,6 +1,12 @@
 from datetime import datetime
 from typing import Any, Dict, List, Literal, Optional
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
+
+
+def _coerce_str_or_bullets(v: Any) -> Any:
+    if isinstance(v, list):
+        return "\n".join(f"• {str(item).strip()}" for item in v if str(item).strip())
+    return v
 
 
 # -------------------- Auth & User --------------------
@@ -111,6 +117,20 @@ class StudyPackRenameRequest(BaseModel):
     title: str = Field(..., min_length=2, max_length=255)
 
 
+class GenerationJobOut(BaseModel):
+    id: str
+    document_id: Optional[int] = None
+    status: Literal["pending", "running", "completed", "failed"]
+    progress_pct: int
+    stage_message: str
+    study_pack_id: Optional[int] = None
+    error_message: Optional[str] = None
+    created_at: datetime
+    updated_at: datetime
+
+    model_config = {"from_attributes": True}
+
+
 class TopicNoteItem(BaseModel):
     topic: str
     source_section: str = "Document"
@@ -130,6 +150,11 @@ class ExamQuestionItem(BaseModel):
     focus_area: str
     answer_outline: str
     difficulty: str = "Intermediate"
+
+    @field_validator("answer_outline", mode="before")
+    @classmethod
+    def _normalize_outline(cls, v: Any) -> Any:
+        return _coerce_str_or_bullets(v)
 
 
 class RevisionSheetData(BaseModel):
@@ -321,6 +346,11 @@ class AIShortLongItem(BaseModel):
     explanation: str
     difficulty: str = "Intermediate"
     source_reference: Optional[str] = None
+
+    @field_validator("correct_answer", "explanation", mode="before")
+    @classmethod
+    def _normalize_text_fields(cls, v: Any) -> Any:
+        return _coerce_str_or_bullets(v)
 
 
 class AIFlashcardItem(BaseModel):
