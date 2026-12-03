@@ -1,0 +1,73 @@
+BIO 204 – Cellular Respiration, Enzymes, and Mendelian Genetics
+University Lecture Notes – Week 5 & Week 6
+
+============================================================
+Chapter 1: Cellular Energy and ATP
+============================================================
+All living cells require energy to perform mechanical work, active transport across membranes, and biosynthetic reactions. The primary energy currency of the cell is Adenosine Triphosphate (ATP). ATP consists of an adenine nitrogenous base, a ribose five-carbon sugar, and three phosphate groups linked by high-energy phosphoanhydride bonds.
+
+When the terminal phosphate bond is broken via hydrolysis (ATP + H2O -> ADP + Pi + energy), free energy is released (approximately -30.5 kJ/mol under standard conditions) and coupled to endergonic cellular processes. Cells continuously regenerate ATP from ADP and inorganic phosphate (Pi) through cellular respiration or photosynthesis.
+
+============================================================
+Chapter 2: Enzymes and Metabolic Regulation
+============================================================
+Enzymes are biological catalysts—mostly proteins—that accelerate chemical reactions by lowering the activation energy barrier (Ea) without being consumed in the reaction. They do not change the overall free energy change (delta G) or the equilibrium position of a reaction.
+
+Key properties of enzyme action:
+- Active Site & Induced Fit: The substrate binds to a specific three-dimensional pocket called the active site. According to the Induced Fit Model, substrate binding causes a subtle conformational change in the enzyme that optimizes catalytic alignment.
+- Factors Affecting Activity: Temperature (high heat denatures proteins by disrupting hydrogen and ionic bonds), pH (extreme pH alters ionization of amino acid side chains), and substrate concentration (rate increases until Vmax saturation when all active sites are occupied).
+- Enzyme Inhibition:
+  1. Competitive Inhibition: An inhibitor structurally similar to the substrate competes directly for the active site. Increasing substrate concentration can overcome competitive inhibition (Km increases, Vmax remains unchanged).
+  2. Non-competitive Inhibition: An inhibitor binds to an allosteric site away from the active site, altering enzyme shape and reducing catalytic efficiency regardless of substrate concentration (Vmax decreases, Km remains unchanged).
+  3. Feedback Inhibition: The end product of a metabolic pathway inhibits an early enzyme in the pathway to prevent overproduction and conserve cellular resources.
+
+============================================================
+Chapter 3: Aerobic Cellular Respiration
+============================================================
+Aerobic cellular respiration oxidizes glucose completely to carbon dioxide and water while capturing energy in ATP:
+C6H12O6 + 6 O2 -> 6 CO2 + 6 H2O + ~30 to 32 ATP
+
+The process occurs in four coordinated stages:
+1. Glycolysis (Cytoplasm, anaerobic):
+   - A 6-carbon glucose molecule is split into two 3-carbon pyruvate molecules.
+   - Net yield per glucose: 2 ATP (via substrate-level phosphorylation) and 2 NADH.
+   - Does not require oxygen.
+2. Pyruvate Oxidation (Mitochondrial matrix):
+   - Each pyruvate is converted into a 2-carbon Acetyl-CoA molecule, releasing 1 CO2 and producing 1 NADH (so 2 CO2 and 2 NADH per glucose).
+3. Citric Acid Cycle / Krebs Cycle (Mitochondrial matrix):
+   - Acetyl-CoA combines with 4-carbon oxaloacetate to form 6-carbon citrate.
+   - Per glucose (two turns of the cycle), it releases 4 CO2 and yields 2 ATP (or GTP), 6 NADH, and 2 FADH2.
+4. Oxidative Phosphorylation (Inner mitochondrial membrane):
+   - Consists of the Electron Transport Chain (ETC) and Chemiosmosis.
+   - NADH and FADH2 donate high-energy electrons to protein complexes I–IV. As electrons pass down the chain, protons (H+) are pumped from the mitochondrial matrix into the intermembrane space, establishing an electrochemical proton gradient (proton-motive force).
+   - Oxygen acts as the final electron acceptor, combining with electrons and H+ to form water (H2O). Without oxygen, the ETC backs up and halts.
+   - Protons flow back into the matrix through ATP Synthase, driving rotation that phosphorylates ADP into ~26–28 ATP.
+
+When oxygen is absent, cells rely on Fermentation to regenerate NAD+ so glycolysis can continue producing 2 ATP per glucose:
+- Lactic Acid Fermentation (e.g., mammalian skeletal muscle during intense exercise): Pyruvate is reduced to lactate.
+- Alcoholic Fermentation (e.g., yeast): Pyruvate is converted to ethanol and CO2.
+
+============================================================
+Chapter 4: Mendelian Genetics and Inheritance Patterns
+============================================================
+Gregor Mendel established the foundational laws of inheritance through controlled crosses of garden pea plants (Pisum sativum).
+
+Core terminology:
+- Gene: A unit of heredity occupying a specific locus on a chromosome.
+- Allele: Alternative versions of a gene (e.g., dominant allele T for tall, recessive allele t for short).
+- Genotype vs. Phenotype: Genotype is the genetic makeup (TT, Tt, tt), while phenotype is the observable trait (tall or short).
+- Homozygous vs. Heterozygous: Homozygous individuals carry two identical alleles (TT or tt); heterozygous individuals carry two different alleles (Tt).
+
+Mendel's Two Laws:
+1. Law of Segregation: During gamete formation (meiosis), the two alleles for a heritable character separate so that each gamete receives only one allele. A monohybrid cross between two heterozygotes (Tt x Tt) produces a 1:2:1 genotypic ratio (1 TT : 2 Tt : 1 tt) and a 3:1 phenotypic ratio.
+2. Law of Independent Assortment: Alleles of different genes located on non-homologous chromosomes assort independently of one another during gamete formation. A dihybrid cross (RrYy x RrYy) yields a classic 9:3:3:1 phenotypic ratio.
+
+============================================================
+Chapter 5: Non-Mendelian Extensions
+============================================================
+Many traits deviate from strict Mendelian dominance:
+- Incomplete Dominance: Heterozygotes display an intermediate phenotype (e.g., red x white snapdragons produce pink F1 offspring).
+- Codominance: Both alleles are fully and simultaneously expressed in the heterozygote (e.g., human AB blood type expresses both IA and IB surface antigens).
+- Multiple Alleles: More than two allele forms exist in the population (e.g., ABO blood group system with IA, IB, and i).
+- Polygenic Inheritance: Multiple genes contribute additively to a single quantitative trait showing continuous variation (e.g., human height and skin pigmentation).
+- Sex-Linked Inheritance: Genes located on the X or Y chromosome (such as hemophilia or red-green color blindness on the X chromosome) show distinct inheritance frequencies between males (XY) and females (XX).

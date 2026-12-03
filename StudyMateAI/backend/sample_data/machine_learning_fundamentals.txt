@@ -1,0 +1,85 @@
+CS 401 – Introduction to Machine Learning & Supervised Learning
+Lecture Notes – Module 1 & Module 2
+
+============================================================
+Section 1: What is Machine Learning?
+============================================================
+Machine Learning (ML) is a subfield of artificial intelligence that enables computer systems to learn patterns from data and improve their performance on a specific task without being explicitly programmed with hard-coded rules. Tom Mitchell (1997) provided a formal definition: "A computer program is said to learn from experience E with respect to some class of tasks T and performance measure P, if its performance at tasks in T, as measured by P, improves with experience E."
+
+For example, in email spam filtering:
+- Task (T): Classifying incoming emails as spam or not spam.
+- Performance Measure (P): Percentage of emails correctly classified (accuracy or F1-score).
+- Experience (E): A labeled dataset of historical emails marked by users as spam or legitimate.
+
+Machine learning is typically divided into three main paradigms:
+1. Supervised Learning: The algorithm learns from labeled training data containing input-output pairs (X, y). Common tasks include classification (predicting discrete categories such as disease diagnosis or sentiment) and regression (predicting continuous numerical values such as house prices or temperature).
+2. Unsupervised Learning: The algorithm discovers hidden structure or patterns in unlabeled data without target outputs. Key tasks include clustering (e.g., K-Means, DBSCAN), dimensionality reduction (e.g., Principal Component Analysis - PCA), and anomaly detection.
+3. Reinforcement Learning: An agent learns optimal actions by interacting with an environment and receiving scalar rewards or penalties over time, aiming to maximize cumulative discounted reward.
+
+============================================================
+Section 2: Data Preprocessing and Feature Engineering
+============================================================
+Real-world datasets are often noisy, incomplete, or differently scaled. Before training a model, practitioners perform several preprocessing steps:
+- Handling Missing Values: Deleting incomplete rows or imputing missing values using mean, median, mode, or model-based imputation.
+- Feature Scaling: Algorithms that rely on distance metrics (like k-Nearest Neighbors and Support Vector Machines) or gradient descent (like Linear Regression and Neural Networks) perform poorly when features have vastly different ranges. Two standard methods are:
+  * Min-Max Normalization: Scales features to a fixed range, typically [0, 1], using x' = (x - min) / (max - min).
+  * Standardization (Z-score scaling): Centers features around mean 0 with standard deviation 1 using x' = (x - mean) / std.
+- Encoding Categorical Variables: Converting text labels into numeric form using One-Hot Encoding (for nominal categories without order) or Ordinal Encoding (for ordered categories such as Low, Medium, High).
+- Train-Validation-Test Split: Data is partitioned into a training set (typically 70-80%) to fit parameters, a validation set to tune hyperparameters and prevent overfitting, and a held-out test set to evaluate final generalization performance on unseen data. Data leakage occurs when information from the validation or test set accidentally influences training (for example, computing scaling statistics on the entire dataset before splitting).
+
+============================================================
+Section 3: Linear Regression and Gradient Descent
+============================================================
+Linear regression models the relationship between a scalar dependent variable y and one or more independent features x using a linear hypothesis function:
+h(x) = w_0 + w_1*x_1 + w_2*x_2 + ... + w_n*x_n = w^T x + b
+
+To measure how well the model fits the training data, we minimize the Mean Squared Error (MSE) cost function:
+J(w, b) = (1 / 2m) * sum_{i=1 to m} (h(x^(i)) - y^(i))^2
+where m is the number of training examples.
+
+Gradient Descent is an iterative optimization algorithm used to minimize J(w, b). At each step, parameters are updated opposite to the gradient of the loss function:
+w_j := w_j - alpha * (dJ / dw_j)
+Here, alpha (learning rate) controls the step size:
+- If alpha is too small, convergence is very slow.
+- If alpha is too large, updates can overshoot the minimum and cause divergence.
+
+Variants of Gradient Descent include:
+1. Batch Gradient Descent: Computes the gradient using the entire training dataset per update. Accurate but slow on large datasets.
+2. Stochastic Gradient Descent (SGD): Updates parameters using one randomly chosen sample per step. Faster and introduces helpful noise, though updates fluctuate.
+3. Mini-Batch Gradient Descent: Uses small batches (e.g., 32, 64, or 128 samples), balancing computational efficiency and stable convergence.
+
+============================================================
+Section 4: Classification, Logistic Regression, and Decision Trees
+============================================================
+Logistic Regression is used for binary classification despite its name. It passes the linear combination z = w^T x + b through the sigmoid (logistic) activation function:
+sigma(z) = 1 / (1 + e^(-z))
+The output lies in (0, 1) and is interpreted as the estimated probability P(y = 1 | x). Instead of MSE (which is non-convex for logistic regression), it minimizes Binary Cross-Entropy (Log Loss):
+L = -[y * log(p) + (1 - y) * log(1 - p)]
+
+Decision Trees classify or predict by recursively partitioning the feature space using axis-aligned splits. At each node, the algorithm chooses the feature and threshold that maximize information gain or minimize impurity:
+- Gini Impurity: G = 1 - sum(p_k^2), measuring how often a randomly chosen element would be mislabeled.
+- Entropy: H = -sum(p_k * log2(p_k)), measuring disorder or uncertainty in the node.
+Decision trees are interpretable and handle non-linear relationships naturally, but deep unconstrained trees easily overfit training data. Ensemble methods such as Random Forests (bagging many decorrelated trees) and Gradient Boosted Trees (training trees sequentially to correct prior errors) significantly improve generalization.
+
+============================================================
+Section 5: Bias-Variance Tradeoff, Overfitting, and Regularization
+============================================================
+The fundamental goal of machine learning is generalization: performing accurately on unseen test data rather than memorizing training data.
+- Underfitting (High Bias): The model is too simple to capture underlying data patterns (e.g., fitting a straight line to quadratic data). Both training error and test error are high.
+- Overfitting (High Variance): The model is overly complex and memorizes noise or random fluctuations in the training set. Training error is very low, while test error is high.
+
+Key techniques to combat overfitting include:
+1. Cross-Validation (e.g., k-Fold CV): Splits data into k folds, training on k-1 folds and validating on the remaining fold iteratively to obtain reliable performance estimates.
+2. Regularization: Adds a penalty term to the loss function to constrain model weights:
+   - L2 Regularization (Ridge): Adds lambda * sum(w_j^2), shrinking weights smoothly toward zero without eliminating them.
+   - L1 Regularization (Lasso): Adds lambda * sum(|w_j|), encouraging sparsity by driving irrelevant feature weights exactly to zero.
+3. Gathering more diverse training data, early stopping during iterative training, and reducing model complexity.
+
+============================================================
+Section 6: Model Evaluation Metrics
+============================================================
+Accuracy = (TP + TN) / (TP + TN + FP + FN) is misleading on imbalanced datasets (for example, fraud detection where 99% of transactions are legitimate). Therefore, practitioners inspect the Confusion Matrix and compute:
+- Precision = TP / (TP + FP): Out of all predicted positives, how many are truly positive? Crucial when false positives are costly (e.g., flagging important emails as spam).
+- Recall (Sensitivity) = TP / (TP + FN): Out of all actual positives, how many did the model catch? Crucial when false negatives are dangerous (e.g., cancer screening).
+- F1-Score = 2 * (Precision * Recall) / (Precision + Recall): The harmonic mean of precision and recall, balancing both concerns.
+- ROC-AUC: Plots True Positive Rate against False Positive Rate across classification thresholds; an AUC of 0.5 corresponds to random guessing, while 1.0 indicates perfect ranking.
