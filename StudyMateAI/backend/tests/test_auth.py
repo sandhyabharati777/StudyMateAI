@@ -51,3 +51,17 @@ def test_register_login_profile_and_password_change(client):
         json={"email": "alice@example.com", "password": "newsecret456"},
     )
     assert ok_login.status_code == 200
+
+
+def test_cors_preflight_allows_local_and_vercel_origins(client):
+    for origin in ("http://127.0.0.1:5173", "https://studymate-ai.vercel.app"):
+        res = client.options(
+            "/api/auth/login",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "content-type,authorization",
+            },
+        )
+        assert res.status_code == 200
+        assert res.headers.get("access-control-allow-origin") == origin

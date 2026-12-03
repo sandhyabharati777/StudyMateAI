@@ -1,9 +1,8 @@
-
 {
   "rewrites": [
     {
-      "source": "/api/(.*)",
-      "destination": "https://studymate-ai-backend-ad2a.onrender.com/api/$1"
+      "source": "/api/:path*",
+      "destination": "https://studymate-ai-backend-ad2a.onrender.com/api/:path*"
     }
   ]
 }

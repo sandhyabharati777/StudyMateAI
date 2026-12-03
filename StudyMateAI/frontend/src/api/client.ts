@@ -1,4 +1,13 @@
 const TOKEN_KEY = 'studymate_token';
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+
+export function buildApiUrl(path: string): string {
+  if (/^https?:\/\//i.test(path)) {
+    return path;
+  }
+  const normalizedPath = path.startsWith('/') ? path : `/${path}`;
+  return `${API_BASE_URL}${normalizedPath}`;
+}
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -30,7 +39,7 @@ async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(path, { ...options, headers });
+  const res = await fetch(buildApiUrl(path), { ...options, headers });
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
     try {
@@ -68,7 +77,7 @@ export const api = {
   ): Promise<T> => {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', path, true);
+      xhr.open('POST', buildApiUrl(path), true);
       const token = getStoredToken();
       if (token) {
         xhr.setRequestHeader('Authorization', `Bearer ${token}`);
@@ -105,7 +114,7 @@ export const api = {
 
   downloadFile: async (path: string, fallbackName: string) => {
     const token = getStoredToken();
-    const res = await fetch(path, {
+    const res = await fetch(buildApiUrl(path), {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
     });
     if (!res.ok) {
